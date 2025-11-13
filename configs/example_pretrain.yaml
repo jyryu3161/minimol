@@ -1,0 +1,230 @@
+# Example Pre-training Configuration for MiniMol
+# This config uses the provided example data in data/example_pretrain_data.csv
+
+constants:
+  seed: 42
+  raise_train_error: true
+  datacache_path: "example_pretrain_cache"
+  name: "minimol_example_pretrain"
+  epochs: 10  # Small number for quick testing
+
+accelerator:
+  type: cpu  # Use CPU for example (change to 'gpu' if available)
+
+datamodule:
+  module_type: "MultitaskFromSmilesDataModule"
+  args:
+    task_specific_args:
+      # Example task using provided sample data
+      example_task:
+        df: null
+        df_path: data/example_pretrain_data.csv
+        splits_path: null  # Auto-generate splits
+
+        smiles_col: "SMILES"
+        label_cols: ["label1", "label2", "label3"]  # Three regression targets
+
+        task_level: graph
+
+        # Normalize labels for better training
+        label_normalization:
+          normalize_val_test: true
+          method: "normal"
+
+        epoch_sampling_fraction: 1.0
+
+    # Featurization settings - reduced for quick example
+    batch_size_training: 8
+    batch_size_inference: 16
+    prepare_dict_or_graph: pyg:graph
+    featurization_n_jobs: 2
+    featurization_progress: true
+    featurization_backend: "loky"
+    dataloading_from: ram
+    processed_graph_data_path: ${constants.datacache_path}
+
+    featurization:
+      atom_property_list_onehot: [atomic-number, group, period, total-valence]
+      atom_property_list_float: [degree, formal-charge, radical-electron, aromatic, in-ring]
+      edge_property_list: [bond-type-onehot, stereo, in-ring]
+      add_self_loop: false
+      explicit_H: false
+      use_bonds_weights: false
+
+      pos_encoding_as_features:
+        pos_types:
+          lap_eigvec:
+            pos_level: node
+            pos_type: laplacian_eigvec
+            num_pos: 8
+            normalization: "none"
+            disconnected_comp: true
+          lap_eigval:
+            pos_level: node
+            pos_type: laplacian_eigval
+            num_pos: 8
+            normalization: "none"
+            disconnected_comp: true
+          rw_pos:
+            pos_level: node
+            pos_type: rw_return_probs
+            ksteps: 16
+
+    num_workers: 2
+    persistent_workers: false
+
+predictor:
+  metrics_on_progress_bar:
+    example_task: []
+
+  metrics_on_training_set:
+    example_task: []
+
+  loss_fun:
+    example_task: mae_ipu
+
+  random_seed: ${constants.seed}
+
+  optim_kwargs:
+    lr: 1e-3  # Higher LR for small dataset
+    weight_decay: 1e-5
+
+  torch_scheduler_kwargs:
+    module_type: WarmUpLinearLR
+    max_num_epochs: ${constants.epochs}
+    warmup_epochs: 2
+    verbose: false
+
+  target_nan_mask: null
+  multitask_handling: flatten
+
+metrics:
+  example_task:
+    - name: mae
+      metric: mae_ipu
+      target_nan_mask: null
+      multitask_handling: mean-per-label
+      threshold_kwargs: null
+    - name: pearsonr
+      metric: pearsonr_ipu
+      threshold_kwargs: null
+      target_nan_mask: null
+      multitask_handling: mean-per-label
+
+trainer:
+  seed: ${constants.seed}
+
+  logger:
+    save_dir: logs/example_pretrain/
+    name: ${constants.name}
+    project: minimol_example
+
+  model_checkpoint:
+    dirpath: ./models_checkpoints/${constants.name}/
+    filename: ${constants.name}
+    monitor: loss/val
+    mode: min
+    save_top_k: 1
+    save_last: true
+
+  trainer:
+    max_epochs: ${constants.epochs}
+    min_epochs: 1
+    check_val_every_n_epoch: 1
+
+# Smaller architecture for quick example
+architecture:
+  model_type: FullGraphMultiTaskNetwork
+
+  pre_nn:
+    out_dim: 64
+    hidden_dims: 128
+    depth: 2
+    activation: relu
+    last_activation: none
+    dropout: 0.1
+    normalization: layer_norm
+    last_normalization: layer_norm
+    residual_type: none
+
+  pre_nn_edges:
+    out_dim: 64
+    hidden_dims: 64
+    depth: 2
+    activation: relu
+    last_activation: none
+    dropout: 0.1
+    normalization: layer_norm
+    last_normalization: layer_norm
+    residual_type: none
+
+  pe_encoders:
+    out_dim: 16
+    pool: "sum"
+    last_norm: null
+    encoders:
+      la_pos:
+        encoder_type: "laplacian_pe"
+        input_keys: ["laplacian_eigvec", "laplacian_eigval"]
+        output_keys: ["feat"]
+        hidden_dim: 32
+        out_dim: 16
+        model_type: 'DeepSet'
+        num_layers: 2
+        num_layers_post: 1
+        dropout: 0.1
+        first_normalization: "none"
+      rw_pos:
+        encoder_type: "mlp"
+        input_keys: ["rw_return_probs"]
+        output_keys: ["feat"]
+        hidden_dim: 32
+        out_dim: 16
+        num_layers: 2
+        dropout: 0.1
+        normalization: layer_norm
+        first_normalization: layer_norm
+
+  # Smaller GNN for example
+  gnn:
+    out_dim: 128
+    out_dim_edges: 32
+    hidden_dims: 128
+    hidden_dims_edges: 64
+    in_dim: 64
+    in_dim_edges: 64
+    depth: 4  # Much smaller than full model
+    activation: gelu
+    last_activation: none
+    dropout: 0.1
+    normalization: layer_norm
+    last_normalization: layer_norm
+    residual_type: simple
+    virtual_node: logsum
+    layer_type: 'pyg:gine'
+
+  graph_output_nn:
+    graph:
+      pooling: [max]
+      out_dim: 256
+      hidden_dims: 128
+      depth: 2
+      activation: relu
+      last_activation: none
+      dropout: 0.1
+      normalization: layer_norm
+      last_normalization: layer_norm
+      residual_type: none
+
+  task_heads:
+    example_task:
+      task_level: graph
+      out_dim: 3  # Three labels
+      hidden_dims: 64
+      depth: 2
+      activation: relu
+      last_activation: none
+      dropout: 0.1
+      normalization: layer_norm
+      last_normalization: "none"
+      residual_type: none

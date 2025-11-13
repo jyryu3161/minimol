@@ -1,0 +1,344 @@
+# MiniMol Pre-training Configuration Template
+#
+# This is a template configuration for pre-training MiniMol on custom molecular data.
+# Modify the task_specific_args section to point to your own data files.
+#
+# Data format requirements:
+# - CSV or Parquet file
+# - Must have a column with SMILES strings
+# - Must have one or more label columns
+# - Labels can be continuous (regression) or discrete (classification)
+#
+# Example CSV format:
+#   SMILES,label1,label2,label3
+#   CCO,0.5,1.2,0.3
+#   c1ccccc1,0.1,0.8,0.5
+#   CC(C)O,-0.2,0.9,0.1
+
+constants:
+  seed: 42
+  raise_train_error: true
+  datacache_path: "pretrain_cache"  # Cache directory for processed graphs
+  name: "minimol_pretrain"          # Experiment name
+  epochs: 100
+
+accelerator:
+  type: gpu  # or 'cpu' if no GPU available
+
+datamodule:
+  module_type: "MultitaskFromSmilesDataModule"
+  args:
+    # ========================================================================
+    # TASK CONFIGURATION - MODIFY THIS SECTION FOR YOUR DATA
+    # ========================================================================
+    task_specific_args:
+
+      # Example Task 1: Custom regression task
+      my_regression_task:
+        df: null
+        df_path: data/my_regression_data.csv  # Path to your CSV/Parquet file
+        splits_path: null  # Optional: path to pre-defined splits (PyTorch tensor)
+                          # If null, will auto-split with 80/10/10 train/val/test
+
+        smiles_col: "SMILES"      # Column name containing SMILES strings
+        label_cols: ["label1", "label2", "label3"]  # List of label columns
+        # OR use glob pattern for many labels:
+        # label_cols: "label*"    # Matches all columns starting with "label"
+
+        task_level: graph         # 'graph' for molecular properties, 'node' for atomic
+
+        # Optional: normalize labels for regression
+        label_normalization:
+          normalize_val_test: true
+          method: "normal"        # 'normal' (z-score) or 'minmax'
+
+        # Optional: use only a fraction of data per epoch (for large datasets)
+        epoch_sampling_fraction: 1.0
+
+        # Optional: sample subset for quick testing
+        # sample_size: 1000
+
+      # Example Task 2: Custom classification task
+      # my_classification_task:
+      #   df_path: data/my_classification_data.csv
+      #   smiles_col: "SMILES"
+      #   label_cols: ["active"]  # Binary or multi-class labels
+      #   task_level: graph
+      #   epoch_sampling_fraction: 1.0
+
+      # You can add multiple tasks for multi-task learning
+      # Each task will have its own prediction head trained jointly
+
+    # ========================================================================
+    # FEATURIZATION SETTINGS
+    # ========================================================================
+    # These settings control how SMILES are converted to graph features
+
+    batch_size_training: 256      # Reduce if out of memory
+    batch_size_inference: 512
+    prepare_dict_or_graph: pyg:graph
+    featurization_n_jobs: -1      # -1 = use all CPU cores
+    featurization_progress: true  # Show progress bar during featurization
+    featurization_backend: "loky"
+    dataloading_from: ram         # Keep processed graphs in RAM (faster)
+    processed_graph_data_path: ${constants.datacache_path}
+
+    featurization:
+      # Atom features (one-hot encoded)
+      atom_property_list_onehot: [atomic-number, group, period, total-valence]
+      # Atom features (continuous)
+      atom_property_list_float: [degree, formal-charge, radical-electron, aromatic, in-ring]
+      # Edge features
+      edge_property_list: [bond-type-onehot, stereo, in-ring]
+
+      add_self_loop: false
+      explicit_H: false
+      use_bonds_weights: false
+
+      # Positional encodings (advanced features)
+      pos_encoding_as_features:
+        pos_types:
+          lap_eigvec:
+            pos_level: node
+            pos_type: laplacian_eigvec
+            num_pos: 8
+            normalization: "none"
+            disconnected_comp: true
+          lap_eigval:
+            pos_level: node
+            pos_type: laplacian_eigval
+            num_pos: 8
+            normalization: "none"
+            disconnected_comp: true
+          rw_pos:
+            pos_level: node
+            pos_type: rw_return_probs
+            ksteps: 16
+
+    num_workers: 4          # Number of dataloader workers
+    persistent_workers: false
+
+# ========================================================================
+# TRAINING SETTINGS
+# ========================================================================
+predictor:
+  metrics_on_progress_bar:
+    my_regression_task: []
+
+  metrics_on_training_set:
+    my_regression_task: []
+
+  # Loss function for each task
+  loss_fun:
+    my_regression_task: mae_ipu  # Options: mae_ipu, mse_ipu, bce_logits_ipu, hybrid_ce_ipu
+    # my_classification_task: bce_logits_ipu  # For binary classification
+
+  random_seed: ${constants.seed}
+
+  # Optimizer settings
+  optim_kwargs:
+    lr: 4e-4              # Learning rate (adjust based on your data size)
+    weight_decay: 1e-7    # L2 regularization
+
+  # Learning rate scheduler
+  torch_scheduler_kwargs:
+    module_type: WarmUpLinearLR
+    max_num_epochs: ${constants.epochs}
+    warmup_epochs: 5      # Linear warmup for first 5 epochs
+    verbose: false
+
+  target_nan_mask: null   # How to handle NaN labels: null, 0, 'ignore-flatten', 'ignore-mean-per-label'
+  multitask_handling: flatten  # 'flatten' or 'mean-per-label'
+
+# ========================================================================
+# METRICS - Define evaluation metrics for each task
+# ========================================================================
+metrics:
+  # For regression tasks
+  my_regression_task:
+    - name: mae
+      metric: mae_ipu
+      target_nan_mask: null
+      multitask_handling: mean-per-label
+      threshold_kwargs: null
+    - name: pearsonr
+      metric: pearsonr_ipu
+      threshold_kwargs: null
+      target_nan_mask: null
+      multitask_handling: mean-per-label
+    - name: r2
+      metric: r2_score_ipu
+      threshold_kwargs: null
+      target_nan_mask: null
+      multitask_handling: mean-per-label
+
+  # For binary classification tasks
+  # my_classification_task:
+  #   - name: auroc
+  #     metric: auroc
+  #     task: binary
+  #     multitask_handling: mean-per-label
+  #     target_nan_mask: ignore
+  #     threshold_kwargs: null
+  #   - name: avpr
+  #     metric: averageprecision
+  #     task: binary
+  #     multitask_handling: mean-per-label
+  #     target_nan_mask: ignore
+  #     threshold_kwargs: null
+
+# ========================================================================
+# TRAINER CONFIGURATION
+# ========================================================================
+trainer:
+  seed: ${constants.seed}
+
+  logger:
+    save_dir: logs/pretrain/
+    name: ${constants.name}
+    project: minimol_pretraining
+
+  model_checkpoint:
+    dirpath: ./models_checkpoints/${constants.name}/
+    filename: ${constants.name}
+    monitor: loss/val        # Metric to monitor for best model
+    mode: min                # 'min' for loss/error, 'max' for accuracy/AUROC
+    save_top_k: 1            # Keep best 1 checkpoint
+    save_last: true          # Also save last checkpoint
+
+  trainer:
+    max_epochs: ${constants.epochs}
+    min_epochs: 1
+    check_val_every_n_epoch: 1  # Validate every epoch
+
+# ========================================================================
+# MODEL ARCHITECTURE
+# ========================================================================
+architecture:
+  model_type: FullGraphMultiTaskNetwork
+
+  # For transfer learning: specify base model shape for MUP
+  # mup_base_path: path/to/base_shape.yaml
+  # mup_load_or_save: load
+
+  # Pre-processing network for node features
+  pre_nn:
+    out_dim: 128
+    hidden_dims: 256
+    depth: 2
+    activation: relu
+    last_activation: none
+    dropout: 0.02
+    normalization: layer_norm
+    last_normalization: layer_norm
+    residual_type: none
+
+  # Pre-processing network for edge features
+  pre_nn_edges:
+    out_dim: 168
+    hidden_dims: 128
+    depth: 2
+    activation: relu
+    last_activation: none
+    dropout: 0.02
+    normalization: layer_norm
+    last_normalization: layer_norm
+    residual_type: none
+
+  # Positional encoding encoders
+  pe_encoders:
+    out_dim: 32
+    pool: "sum"
+    last_norm: null
+    encoders:
+      la_pos:
+        encoder_type: "laplacian_pe"
+        input_keys: ["laplacian_eigvec", "laplacian_eigval"]
+        output_keys: ["feat"]
+        hidden_dim: 64
+        out_dim: 32
+        model_type: 'DeepSet'
+        num_layers: 2
+        num_layers_post: 1
+        dropout: 0.1
+        first_normalization: "none"
+      rw_pos:
+        encoder_type: "mlp"
+        input_keys: ["rw_return_probs"]
+        output_keys: ["feat"]
+        hidden_dim: 64
+        out_dim: 32
+        num_layers: 2
+        dropout: 0.1
+        normalization: layer_norm
+        first_normalization: layer_norm
+
+  # Main GNN (Graph Neural Network) layers
+  gnn:
+    out_dim: 512              # Output dimension (fingerprint size)
+    out_dim_edges: 64
+    hidden_dims: 336          # Hidden layer size
+    hidden_dims_edges: 168
+    in_dim: 128
+    in_dim_edges: 168
+    depth: 16                 # Number of GNN layers (adjust for model capacity)
+    activation: gelu
+    last_activation: none
+    dropout: 0.02
+    normalization: layer_norm
+    last_normalization: layer_norm
+    residual_type: simple
+    virtual_node: logsum      # Use virtual node for global graph info
+    layer_type: 'pyg:gine'    # GIN-E (Graph Isomorphism Network with Edge features)
+
+  # Graph-level and node-level output networks
+  graph_output_nn:
+    graph:
+      pooling: [max]          # Global pooling: max, mean, sum
+      out_dim: 1024
+      hidden_dims: 512
+      depth: 2
+      activation: relu
+      last_activation: none
+      dropout: 0.02
+      normalization: layer_norm
+      last_normalization: layer_norm
+      residual_type: none
+    node:
+      pooling: [max]
+      out_dim: 64
+      hidden_dims: 256
+      depth: 2
+      activation: relu
+      last_activation: none
+      dropout: 0.02
+      normalization: layer_norm
+      last_normalization: "none"
+      residual_type: none
+
+  # Task-specific prediction heads
+  task_heads:
+    my_regression_task:
+      task_level: graph
+      out_dim: 3              # Number of output labels (must match label_cols)
+      hidden_dims: 128
+      depth: 2
+      activation: relu
+      last_activation: none
+      dropout: 0.02
+      normalization: layer_norm
+      last_normalization: "none"
+      residual_type: none
+
+    # Add more task heads for multi-task learning
+    # my_classification_task:
+    #   task_level: graph
+    #   out_dim: 1            # Binary classification
+    #   hidden_dims: 128
+    #   depth: 2
+    #   activation: relu
+    #   last_activation: none
+    #   dropout: 0.02
+    #   normalization: layer_norm
+    #   last_normalization: "none"
+    #   residual_type: none
